@@ -1,6 +1,6 @@
 # NermaiPar — Prototype Links
 
-- **Telegram Bot (`@Nermaiparbot`):** https://t.me/Nermaiparbot
+- **Telegram Bot (`@Nermaiparbot`):** https://t.me/Nermaiparbot — send `/start` or `/demo` for judge test prompts.
 - **Discord Bot (`@Nerman` Invite):** https://discord.com/oauth2/authorize?client_id=1567186483947905044&permissions=68608&scope=bot
 
 ## Live Testing Note for Judges

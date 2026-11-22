@@ -1,8 +1,49 @@
 """Discord bot. Free. Needs a bot token and the Message Content intent."""
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 
-from check import check_claim, format_reply
+from check import (
+    check_claim,
+    format_reply,
+    is_assistant_request,
+    is_small_talk,
+    is_training_request,
+)
+from messages import DEMO, HELP_TRIGGERS, START
+
+IST = timezone(timedelta(hours=5, minutes=30))
+CHECKING = "Checking…"
+
+REACTIONS = {
+    "true": "👍",
+    "false": "👎",
+    "misleading": "🤔",
+    "unverified": "👀",
+    "chat": "👋",
+}
+
+
+def _answer(text, session=""):
+    cleaned = (text or "").strip()
+    lowered = cleaned.lower()
+    if lowered in HELP_TRIGGERS:
+        return START, "👋"
+    if lowered == "/demo":
+        return DEMO, "👋"
+    result = check_claim(cleaned, session=session)
+    return format_reply(result), REACTIONS.get(result.get("verdict"), "👀")
+
+
+def _is_quick(text):
+    lowered = (text or "").strip().lower()
+    if lowered in HELP_TRIGGERS or lowered == "/demo":
+        return True
+    return (
+        is_small_talk(text)
+        and not is_assistant_request(text)
+        and not is_training_request(text)
+    )
 
 
 def run(token):
@@ -18,7 +59,13 @@ def run(token):
 
     @client.event
     async def on_ready():
-        print(f"Discord bot is running as {client.user}. Mention it or DM it.")
+        print(
+            f"Discord bot is running as {client.user}. Mention it or DM it.",
+        )
+        print(
+            "NermaiPar Discord online at",
+            datetime.now(IST).strftime("%Y-%m-%d %H:%M IST"),
+        )
 
     @client.event
     async def on_message(message):
@@ -32,10 +79,27 @@ def run(token):
         if client.user:
             text = text.replace(f"<@{client.user.id}>", " ").replace(f"<@!{client.user.id}>", " ")
         text = text.strip()
-        if text.lower() in {"", "help", "/help"}:
-            reply = "Paste a suspicious forward. I will reply with True, False, Misleading, or Unverified."
-        else:
-            reply = format_reply(check_claim(text))
-        await message.channel.send(reply[:1900])
+        session = str(message.author.id)
+        if _is_quick(text):
+            reply, emoji = _answer(text, session=session)
+            await message.reply(reply[:1900], mention_author=False)
+            if emoji:
+                try:
+                    await message.add_reaction(emoji)
+                except (discord.HTTPException, discord.Forbidden):
+                    pass
+            return
+        pending = await message.reply(CHECKING, mention_author=False)
+        reply, emoji = _answer(text, session=session)
+        body = reply[:1900] if reply else "Done."
+        try:
+            await pending.edit(content=body)
+        except discord.HTTPException:
+            await message.reply(body[:1900], mention_author=False)
+        if emoji:
+            try:
+                await message.add_reaction(emoji)
+            except (discord.HTTPException, discord.Forbidden):
+                pass
 
     asyncio.run(client.start(token))

@@ -23,6 +23,9 @@ MODEL = os.environ.get("GEMMA_MODEL", "gemma-4-26b-a4b-it")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_OPENROUTER_MODEL = "google/gemma-4-31b-it:free"
 
+# One pending true/false quiz per chat user (Discord user id or Telegram chat:user).
+_TRAINING_PENDING = {}
+
 KNOWN = [
     {
         "name": "health",
@@ -30,7 +33,7 @@ KNOWN = [
         "verdict": "false",
         "trick": "Fake urgency",
         "summary": "No government herbal cure exists. This is a chain message made to spread panic.",
-        "reply": "Thank you for thinking of our health. I checked this. There is no emergency herbal cure from the government. Please don't forward it. It could make someone skip real treatment.",
+        "reply": "Thank you for caring about everyone's health. I checked this — there is no emergency herbal cure from the government. Please don't forward it; it could make someone skip real treatment.",
     },
     {
         "name": "phishing",
@@ -39,6 +42,17 @@ KNOWN = [
         "trick": "Disguised link",
         "summary": "Banks do not send short links or demand instant KYC by text. This is a password trap.",
         "reply": "Please don't click that link. Banks never ask you to update KYC through a short link. Open the bank app yourself, and never share an OTP.",
+    },
+    {
+        "name": "rbi_ban",
+        "test": re.compile(
+            r"(banning|baning|stopped|withdraw).{0,40}(500|rupy|rupee)",
+            re.I,
+        ),
+        "verdict": "false",
+        "trick": "False authority",
+        "summary": "RBI does not ban ₹500 notes through random forwards. These messages are old hoaxes or scams.",
+        "reply": "This looks like a false rumour about ₹500 notes. RBI announces real policy on rbi.org.in — please check there before forwarding.",
     },
     {
         "name": "isro",
@@ -71,8 +85,42 @@ def _flags(text):
     return [label for label, pattern in rules if pattern.search(text)]
 
 
+def _advice_reply(text):
+    bare = _bare(text)
+    if not re.search(
+        r"\bwhat should i tell\b|\bhow (?:do|should) i (?:reply|respond|answer)\b",
+        bare,
+    ):
+        return None
+    return {
+        "verdict": "chat",
+        "trick": "None",
+        "summary": "",
+        "reply": (
+            "Uncle, thank you for sharing this. I could not verify it on an official site yet. "
+            "Could we wait before forwarding it to others?"
+        ),
+        "answer": (
+            "Stay calm and respectful. Say you are not sure it is verified, suggest checking "
+            "the official ministry or company website together, and ask them not to forward "
+            "it until there is a proper source. Paste the exact forward here if you want a "
+            "full check."
+        ),
+        "correction": "",
+        "engine": "local",
+        "searched": False,
+    }
+
+
 def local_check(text):
+    skip_health = _is_question(text) and re.search(
+        r"\b(tell|uncle|aunt|elder|grandma|grandpa|mom|dad|parent)\b",
+        text,
+        re.I,
+    )
     for claim in KNOWN:
+        if skip_health and claim["name"] == "health":
+            continue
         if claim["test"].search(text):
             return {
                 "verdict": claim["verdict"],
@@ -136,6 +184,10 @@ def _normalize(text):
         (r"\bdissapeard\b", "disappeared"),
         (r"\bdissapeared\b", "disappeared"),
         (r"\bdisapeard\b", "disappeared"),
+        (r"\bbaning\b", "banning"),
+        (r"\brupy\b", "rupee"),
+        (r"\bexchang\b", "exchange"),
+        (r"\bemediately\b", "immediately"),
     )
     for pattern, replacement in swaps:
         cleaned = re.sub(pattern, replacement, cleaned, flags=re.I)
@@ -202,6 +254,29 @@ def _search_notes(text):
     if found:
         return found
     return ["Headline: " + title for title in _rss_titles(query)[:4]]
+
+
+def _first_headline_hint(notes):
+    """One short line from live search for judges (no URL in RSS text)."""
+    for line in str(notes or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("Web: "):
+            head = re.sub(r"^Web:\s*", "", line)
+            return head.split(".")[0].strip()[:220]
+        if line.startswith("Headline: "):
+            return re.sub(r"^Headline:\s*", "", line).strip()[:220]
+    return ""
+
+
+def _attach_source(result, notes):
+    if not result or result.get("verdict") == "chat":
+        return result
+    hint = _first_headline_hint(notes)
+    if hint:
+        result["source_hint"] = hint
+    return result
 
 
 def _news_notes(text):
@@ -297,12 +372,20 @@ def is_small_talk(text):
         r"who are you",
         r"what can you do",
         r"help",
+        r"ask me a question",
+        r"i ll verify",
+        r"i will verify",
     )
     if any(re.fullmatch(pattern, greeting) for pattern in patterns):
         return True
+    if re.fullmatch(r"(nerman|erman)", bare):
+        return True
     # "I want to tell the news and I will fact check it" is an instruction, not news.
-    about_bot = re.search(r"\b(news|fact check|check it|check this|forward)\b", bare)
-    talking = re.search(r"\b(i want|i will|i am going|going to|gonna|can you|could you)\b", bare)
+    about_bot = re.search(r"\b(news|fact check|check it|check this|forward|verify)\b", bare)
+    talking = re.search(
+        r"\b(i want|i will|i am going|going to|gonna|can you|could you|ask me)\b",
+        bare,
+    )
     claim = re.search(
         r"\b(nvidia|died|killed|cure|hacked|virus|chip|isro|rbi|exploding|bitcoin|election)\b",
         bare,
@@ -310,9 +393,128 @@ def is_small_talk(text):
     return bool(about_bot and talking and not claim)
 
 
+def is_assistant_request(text):
+    """Headlines and chatty asks go to Gemini without a verdict stamp."""
+    bare = _bare(text)
+    if re.search(
+        r"\b(latest headlines|latest news|news headlines|headlines today|"
+        r"what(?:'| i)s in the news|tell me (?:the )?(?:latest )?(?:news|headlines)|"
+        r"give me (?:the )?(?:news|headlines)|news update|current events)\b",
+        bare,
+    ):
+        return True
+    if re.search(r"\bask me a question\b", bare):
+        return True
+    if re.search(r"\b(summarize|summary of) (?:the )?news\b", bare):
+        return True
+    if re.search(
+        r"\bwhat should i tell\b|\bhow (?:do|should) i (?:reply|respond|answer)\b",
+        bare,
+    ):
+        return True
+    return False
+
+
+def is_training_request(text):
+    bare = _bare(text)
+    if re.search(
+        r"\b(false or real|real or fake|fake or real|true or false|"
+        r"quiz me|test me|practice)\b",
+        bare,
+    ) and re.search(r"\b(give me|send me|i ll say|i will say|guess)\b", bare):
+        return True
+    return bool(re.search(r"\bgive me (?:some )?(?:false|real|fake) (?:or|and) ", bare))
+
+
+def _is_training_guess(text):
+    bare = _bare(text)
+    return bare in {"true", "false", "t", "f"}
+
+
+def _training_prompt():
+    today = date.today().strftime("%d %B %Y")
+    return f"""You are NermaiPar running a short True or False quiz for a student in India.
+Today is {today}.
+
+Return JSON only with keys: verdict, answer, training_claim, training_correct, trick, summary, correction, reply.
+
+Rules:
+- verdict must be chat.
+- training_claim: one short sentence that sounds like a WhatsApp forward (health, bank, space, politics, or tech). Mix true and false across runs.
+- training_correct: true or false (the real answer to training_claim).
+- answer: two sentences. First line starts with "Guess True or False:" then quote training_claim on the next line. Last sentence: "Reply with True or False."
+- Leave trick, summary, correction, and reply empty.
+- Do not reveal true/false in answer. Do not say Namaste."""
+
+
+def training_check(session=""):
+    key = _api_key()
+    claim = ""
+    correct = "false"
+    if key:
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent"
+        parsed = _gemini_payload(url, key, _training_prompt(), seconds=18)
+        if parsed:
+            raw = parsed.get("answer") or ""
+            claim = str(parsed.get("training_claim") or "").strip()
+            correct = str(parsed.get("training_correct") or "false").strip().lower()
+            if correct not in {"true", "false"}:
+                correct = "false"
+    if not claim:
+        bank = [
+            ("The RBI said every ₹500 note has a GPS chip inside it.", "false"),
+            ("ISRO announces major launches on its official website.", "true"),
+            ("Drinking warm garlic water cures COVID overnight, says a viral forward.", "false"),
+        ]
+        claim, correct = bank[len(session or "0") % len(bank)]
+
+    if session:
+        _TRAINING_PENDING[session] = {"claim": claim, "correct": correct}
+
+    return {
+        "verdict": "chat",
+        "trick": "None",
+        "summary": "",
+        "reply": "",
+        "answer": f'Guess True or False:\n\n"{claim}"\n\nReply with True or False.',
+        "correction": "",
+        "engine": "gemini" if key else "local",
+        "searched": False,
+    }
+
+
+def _training_grade(text, session):
+    entry = _TRAINING_PENDING.pop(session, None)
+    if not entry:
+        return None
+    guess_true = _bare(text) in {"true", "t"}
+    was_true = entry["correct"] == "true"
+    if guess_true == was_true:
+        answer = f"Correct. That claim is {entry['correct'].upper()}."
+    else:
+        answer = (
+            f"Not quite. That claim is {entry['correct'].upper()}. "
+            f'It was: "{entry["claim"]}"'
+        )
+    return {
+        "verdict": "chat",
+        "trick": "None",
+        "summary": "",
+        "reply": "",
+        "answer": answer,
+        "correction": "",
+        "engine": "local",
+        "searched": False,
+    }
+
+
 def _chat_result(text):
     bare = _bare(text)
-    if re.search(r"\b(news|fact check)\b", bare) and re.search(r"\b(i want|i will|going to|gonna)\b", bare):
+    if re.search(r"ask me a question", bare):
+        answer = "Sure. Send the claim or question you want checked."
+    elif re.search(r"\b(news|fact check|verify)\b", bare) and re.search(
+        r"\b(i want|i will|going to|gonna)\b", bare,
+    ):
         answer = "Send the news here. I'll check it."
     elif re.search(r"who are you|what can you do|help", bare):
         answer = "I'm NermaiPar. Paste a forward or ask a question, and I'll check it."
@@ -338,6 +540,8 @@ def _chat_result(text):
 
 
 def _is_question(text):
+    if is_assistant_request(text):
+        return False
     stripped = text.strip()
     if stripped.endswith("?"):
         return True
@@ -388,7 +592,9 @@ Rules:
 - If notes are empty and the claim is fresh news, verdict is unverified. Never invent a year.
 - If the message is only a greeting, thanks, or chat with no factual claim, verdict is chat. answer is a short friendly reply. Leave trick, summary, and reply empty. correction stays empty unless a real word changed.
 - If they ask the weather, the time, or any normal question, answer it in answer. Use verdict chat unless they asked you to judge a forward. Never tell them not to forward their own question.
-- Use the web notes. They are a live news search from just now. If a note is about a different story, ignore it. If the notes contradict the message, say so."""
+- Use the web notes. They are a live news search from just now. If a note is about a different story, ignore it. If the notes contradict the message, say so.
+- If the message says someone resigned, died, was fired, or got a new job, verdict must be unverified unless the web notes clearly state that same event. Never invent resignation or death. Never claim that headlines or web reports confirm it unless a web note says so.
+- Do not say Namaste. Write normal English."""
 
 
 def _from_model_text(raw, engine):
@@ -404,7 +610,7 @@ def _from_model_text(raw, engine):
     verdict = str(parsed.get("verdict", "")).strip().lower()
     if verdict not in VERDICTS:
         return None
-    return {
+    out = {
         "verdict": verdict,
         "trick": str(parsed.get("trick") or "Unverified source").strip(),
         "summary": str(parsed.get("summary") or "Could not confirm this claim.").strip(),
@@ -412,6 +618,87 @@ def _from_model_text(raw, engine):
         "answer": str(parsed.get("answer") or "").strip(),
         "correction": str(parsed.get("correction") or "").strip(),
         "engine": engine,
+    }
+    if parsed.get("training_claim"):
+        out["training_claim"] = str(parsed.get("training_claim")).strip()
+    if parsed.get("training_correct"):
+        out["training_correct"] = str(parsed.get("training_correct")).strip().lower()
+    return out
+
+
+def _guard_resignation(result, text, notes):
+    """Block viral CEO resignation hoaxes; require a trusted source for TRUE."""
+    if not result:
+        return result
+    blob = f"{text} {result.get('summary', '')} {result.get('answer', '')}".lower()
+    if not re.search(r"\bresign|stepped down|interim ceo\b", blob, re.I):
+        return result
+    if re.search(r"\b(spy|affair|chinese|extramarital|rumou?r|mistress)\b", blob, re.I):
+        return {
+            **result,
+            "verdict": "false",
+            "trick": "Viral hoax",
+            "summary": (
+                "This resignation and spy story is a known viral format, "
+                "not an official announcement."
+            ),
+            "reply": "Do not forward. Check Nvidia investor relations or Reuters for CEO news.",
+            "answer": (
+                "This matches a viral CEO resignation hoax. "
+                "Nvidia has not announced this through official channels."
+            ),
+        }
+    trusted = re.compile(
+        r"sec\.gov|reuters\.com|apnews\.com|bbc\.com|bloomberg|"
+        r"nvidia\.com/investor\.nvidia\.com",
+        re.I,
+    )
+    notes_text = notes if isinstance(notes, str) else "\n".join(notes or [])
+    if result["verdict"] in {"true", "misleading"} and not trusted.search(notes_text, re.I):
+        if not re.search(r"\bresign|stepped down|interim ceo\b", notes_text, re.I):
+            return result
+        return {
+            **result,
+            "verdict": "unverified",
+            "trick": "No official source",
+            "summary": "No official Nvidia or major news source confirmed this yet.",
+            "reply": "Check Nvidia investor relations or a trusted newsroom before sharing.",
+            "answer": (
+                "I could not verify a CEO change from this alone. "
+                "Use an official company or major news source."
+            ),
+        }
+    return result
+
+
+def _guard_headline(result, text, notes):
+    """Do not say TRUE on resignations or deaths unless the search notes say so."""
+    if not result or result.get("verdict") not in {"true", "misleading"}:
+        return result
+    if not re.search(
+        r"\b(resign|resigned|stepped down|stepping down|fired|died|death|killed|interim ceo|new ceo)\b",
+        text,
+        re.I,
+    ):
+        return result
+    notes_l = notes.lower()
+    if re.search(
+        r"\b(resign|resigned|stepped down|interim ceo|chief executive|passed away|died)\b",
+        notes_l,
+    ):
+        return result
+    return {
+        "verdict": "unverified",
+        "trick": "No matching headline",
+        "summary": "Today's search did not confirm this claim.",
+        "reply": "I could not verify this yet. Please check an official news source before sharing.",
+        "answer": (
+            "I could not confirm that from today's headlines. "
+            "Treat it as unverified until you see an official source."
+        ),
+        "correction": result.get("correction") or "",
+        "original": result.get("original") or "",
+        "engine": result.get("engine") or "gemini",
     }
 
 
@@ -535,6 +822,71 @@ def _gemini_payload(url, key, prompt, seconds):
     return None
 
 
+def _assistant_prompt(text, notes=""):
+    today = date.today().strftime("%d %B %Y")
+    block = notes.strip() or "No headlines were retrieved."
+    return f"""You are NermaiPar, a friendly fact-check assistant for students and families in India.
+Today is {today}.
+
+Web notes:
+{block[:2000]}
+
+User:
+{text[:800]}
+
+Return JSON only with keys: verdict, answer, trick, summary, correction, reply.
+
+Rules:
+- verdict must be chat. No True, False, Misleading, or Unverified stamp.
+- answer: 2 to 4 short sentences in plain English. If they asked for headlines, name distinct stories from the notes.
+- Leave trick, summary, correction, and reply empty unless a real spelling fix is needed.
+- Do not say Namaste.
+- Do not tell them to pause or stop forwarding unless they pasted an actual suspicious forward."""
+
+
+def assistant_check(text, reading=""):
+    advice = _advice_reply(text)
+    if advice:
+        return advice
+    key = _api_key()
+    bare = _bare(text)
+    if re.search(r"\b(headline|news|current events)\b", bare):
+        query = "top world news headlines today"
+    else:
+        query = text[:140]
+    lines = _search_notes(query)
+    if not lines:
+        lines = _search_notes("India news today")
+    notes = "\n".join(lines)
+    if key:
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent"
+        parsed = _gemini_payload(url, key, _assistant_prompt(text, notes), seconds=20)
+        if parsed:
+            parsed["verdict"] = "chat"
+            parsed["trick"] = "None"
+            parsed["reply"] = ""
+            parsed["engine"] = "gemini"
+            parsed["searched"] = bool(notes.strip())
+            return parsed
+    lines = [line.strip() for line in lines if line.strip()][:4]
+    if lines:
+        answer = "Here is what search found right now: " + " ".join(
+            re.sub(r"^Web:\s*", "", line) for line in lines[:3]
+        )
+    else:
+        answer = "I could not pull headlines just now. Paste a claim and I will check it."
+    return {
+        "verdict": "chat",
+        "trick": "None",
+        "summary": "",
+        "reply": "",
+        "answer": answer[:900],
+        "correction": "",
+        "engine": "local",
+        "searched": bool(lines),
+    }
+
+
 def gemma_check(text, notes="", reading=""):
     key = _api_key()
     if not key:
@@ -545,7 +897,9 @@ def gemma_check(text, notes="", reading=""):
     parsed = _gemini_payload(url, key, prompt, seconds=18)
     if not parsed:
         return None
-    return _guard(parsed, reading or text, notes)
+    parsed = _guard(parsed, reading or text, notes)
+    parsed = _guard_resignation(parsed, reading or text, notes)
+    return _guard_headline(parsed, reading or text, notes)
 
 
 def _openrouter_key():
@@ -589,7 +943,7 @@ def _openrouter_post(body, key):
                 handle.write("X-OpenRouter-Title: NermaiPar\n")
             proc = subprocess.run(
                 [
-                    curl, "-sS", "-m", "25",
+                    curl, "-sS", "-m", "12",
                     "-H", f"@{header_path}",
                     "--data-binary", "@-",
                     OPENROUTER_URL,
@@ -621,7 +975,7 @@ def _openrouter_post(body, key):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=25) as response:
+        with urllib.request.urlopen(request, timeout=12) as response:
             return response.read().decode("utf-8")
     except (urllib.error.URLError, TimeoutError, OSError):
         return None
@@ -665,11 +1019,32 @@ def _finish(result, original, reading):
     return result
 
 
-def check_claim(text):
+def check_claim(text, session=""):
     original = " ".join(str(text or "").split())
-    if is_small_talk(original):
-        return _chat_result(original)
     cleaned = _normalize(original)
+    if session and _is_training_guess(cleaned):
+        graded = _training_grade(cleaned, session)
+        if graded:
+            return _finish(graded, original, cleaned)
+        return _finish(
+                {
+                    "verdict": "chat",
+                    "trick": "None",
+                    "summary": "",
+                    "reply": "",
+                    "answer": (
+                        "No quiz is waiting. Ask me to give you false or real info "
+                        "and I will send a claim to guess."
+                    ),
+                    "correction": "",
+                    "engine": "local",
+                    "searched": False,
+                },
+            original,
+            cleaned,
+        )
+    if is_small_talk(original) and not is_assistant_request(original):
+        return _chat_result(original)
     if not cleaned:
         return {
             "verdict": "unverified",
@@ -682,6 +1057,11 @@ def check_claim(text):
             "question": False,
             "engine": "local",
         }
+    if is_training_request(cleaned):
+        return _finish(training_check(session), original, cleaned)
+    if is_assistant_request(cleaned):
+        remote = assistant_check(original, cleaned)
+        return _finish(remote, original, cleaned)
     weather = _weather_note(cleaned)
     if weather and _is_question(cleaned):
         return _finish({
@@ -698,10 +1078,13 @@ def check_claim(text):
     remote = gemma_check(original, notes, cleaned)
     if remote:
         remote["searched"] = "Web:" in notes or "Headline:" in notes
+        _attach_source(remote, notes)
         return _finish(remote, original, cleaned)
     remote = openrouter_check(original, notes, cleaned)
     if remote:
-        return _finish(_guard(remote, cleaned, notes), original, cleaned)
+        remote = _guard(remote, cleaned, notes)
+        _attach_source(remote, notes)
+        return _finish(remote, original, cleaned)
     if "brev" in notes.lower():
         print("Model check returned nothing. Using the Nvidia Brev note.")
         return _finish(_guard(
@@ -715,8 +1098,13 @@ def check_claim(text):
             cleaned,
             notes,
         ), original, cleaned)
+    advice = _advice_reply(cleaned)
+    if advice:
+        return _finish(advice, original, cleaned)
     print("Model check returned nothing. Using the saved hoax list.")
-    return _finish(local_check(cleaned), original, cleaned)
+    local = local_check(cleaned)
+    _attach_source(local, notes)
+    return _finish(local, original, cleaned)
 
 
 def format_reply(result):
@@ -727,10 +1115,10 @@ def format_reply(result):
         "unverified": "UNVERIFIED",
     }
     action = {
-        "true": "Safe to share if you include the official source.",
-        "false": "Do not forward.",
-        "misleading": "Do not forward. Part of this is twisted.",
-        "unverified": "Pause. Do not forward yet.",
+        "true": "Safe to share with an official link — do not forward this message alone.",
+        "false": "Do not forward. Delete it in the group if you can.",
+        "misleading": "Do not forward. Part of this is twisted or outdated.",
+        "unverified": "Pause. Wait for an official source before you share.",
     }
     stamp = labels.get(result["verdict"], "UNVERIFIED")
     lines = []
@@ -742,28 +1130,23 @@ def format_reply(result):
     if result.get("answer"):
         lines.extend([result["answer"], ""])
     if result.get("verdict") == "chat":
-        return "\n".join(line for line in lines if line is not None).strip()
+        body = "\n".join(line for line in lines if line is not None).strip()
+        paste = str(result.get("reply") or "").strip()
+        if paste:
+            body += "\n\nReply you can send:\n" + paste
+        return body
     lines.append(f"NermaiPar · {stamp}")
     trick = result.get("trick") or ""
     if trick and trick not in {"None", "Unverified source"}:
         lines.append(f"Trick: {trick}")
+    source = str(result.get("source_hint") or "").strip()
+    if source:
+        lines.append(f"News check: {source}")
     if not result.get("answer") and result.get("summary"):
         lines.extend(["", result["summary"]])
     lines.append(action.get(result["verdict"], "Pause."))
     if result.get("reply") and not result.get("question"):
         lines.extend(["", "Reply you can send:", result["reply"]])
-    engine = result.get("engine")
-    if engine == "gemma":
-        lines.extend(["", "Checked with Gemma."])
-    elif engine == "gemini":
-        if result.get("searched"):
-            lines.extend(["", "Checked with Gemini, using web search."])
-        else:
-            lines.extend(["", "Checked with Gemini."])
-    elif engine == "openrouter":
-        lines.extend(["", "Checked with OpenRouter."])
-    else:
-        lines.extend(["", "Checked with NermaiPar's saved hoax list."])
     return "\n".join(lines)
 
 

@@ -4,8 +4,8 @@
 Built by **Team Nermai TOPpers** (Tejas, Oviyan, Prithish) for **VerseHack 2026 — Round 2**.
 
 ## Try Our Bots
-- **Telegram Bot:** https://t.me/Nermaiparbot
-- **Discord Bot Invite:** https://discord.com/oauth2/authorize?client_id=1567186483947905044&permissions=68608&scope=bot
+- **Telegram Bot:** https://t.me/Nermaiparbot — type `/demo` for three quick test prompts
+- **Discord Bot Invite:** https://discord.com/oauth2/authorize?client_id=1567186483947905044&permissions=68608&scope=bot — mention `@Nerman` or DM it; type `help` or `/demo`
 
 *(Note: As a student hackathon MVP, the bots run from our local machine during demo hours. Our submission video shows both bots replying live.)*
 
